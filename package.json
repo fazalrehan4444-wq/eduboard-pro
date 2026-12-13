@@ -1,0 +1,13 @@
+{
+  "name": "eduboard-pro-offline",
+  "version": "1.0.0",
+  "private": true,
+  "description": "EduBoard Pro — 100% Offline Digital Teaching Board & Studio Android App",
+  "dependencies": {
+    "@capacitor/core": "^6.1.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.1.2",
+    "@capacitor/android": "^6.1.2"
+  }
+}
