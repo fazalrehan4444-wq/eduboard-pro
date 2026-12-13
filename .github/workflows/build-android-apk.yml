@@ -1,0 +1,262 @@
+name: Build Offline EduBoard Pro APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Bundle 100% Offline Web Assets into www/
+        run: |
+          mkdir -p www/vendor
+          cp index.html www/index.html
+          if [ -f manifest.json ]; then cp manifest.json www/manifest.json; fi
+          if [ -f sw.js ]; then cp sw.js www/sw.js; fi
+          curl -fsSL https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js -o www/vendor/lucide.min.js || true
+          curl -fsSL https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js -o www/vendor/pdf.min.js || true
+          curl -fsSL https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js -o www/vendor/pdf.worker.min.js || true
+          curl -fsSL https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js -o www/vendor/jspdf.umd.min.js || true
+          cat > tailwind.input.css << "EOF"
+          @tailwind base;
+          @tailwind components;
+          @tailwind utilities;
+          EOF
+          cat > tailwind.config.js << "EOF"
+          module.exports = { darkMode: "class", content: ["./www/index.html"] };
+          EOF
+          npx --yes tailwindcss@3.4.17 -c tailwind.config.js -i tailwind.input.css -o www/vendor/tailwind.css --minify
+          node -e '
+            const fs = require("fs");
+            let html = fs.readFileSync("www/index.html", "utf8");
+            html = html.replace(/<script src="https:\/\/cdn\.tailwindcss\.com"><\/script>/g, "<link rel=\"stylesheet\" href=\"./vendor/tailwind.css\" />");
+            html = html.replace(/<link[^>]*fonts\.googleapis\.com[^>]*>/g, "");
+            html = html.replace(/<link[^>]*fonts\.gstatic\.com[^>]*>/g, "");
+            html = html.replace(/https:\/\/unpkg\.com\/lucide@latest/g, "./vendor/lucide.min.js");
+            html = html.replace(/https:\/\/cdnjs\.cloudflare\.com\/ajax\/libs\/pdf\.js\/3\.11\.174\/pdf\.min\.js/g, "./vendor/pdf.min.js");
+            html = html.replace(/https:\/\/cdnjs\.cloudflare\.com\/ajax\/libs\/jspdf\/2\.5\.1\/jspdf\.umd\.min\.js/g, "./vendor/jspdf.umd.min.js");
+            html = html.replace("</head>", "<script>window.__EDUBOARD_LOCAL_PDF_WORKER__=\"./vendor/pdf.worker.min.js\";</script></head>");
+            fs.writeFileSync("www/index.html", html, "utf8");
+          '
+
+      - name: Install Capacitor & Generate Android Project
+        run: |
+          npm install
+          npx cap add android
+
+      - name: Configure Offline Mic, Camera, Bluetooth & Native Downloads Bridge
+        run: |
+          node -e '
+            const fs = require("fs");
+            const mfPath = "android/app/src/main/AndroidManifest.xml";
+            let mf = fs.readFileSync(mfPath, "utf8");
+            const perms = [
+              "<uses-permission android:name=\"android.permission.RECORD_AUDIO\" />",
+              "<uses-permission android:name=\"android.permission.CAMERA\" />",
+              "<uses-permission android:name=\"android.permission.MODIFY_AUDIO_SETTINGS\" />",
+              "<uses-permission android:name=\"android.permission.WAKE_LOCK\" />",
+              "<uses-permission android:name=\"android.permission.BLUETOOTH\" android:maxSdkVersion=\"30\" />",
+              "<uses-permission android:name=\"android.permission.BLUETOOTH_CONNECT\" />",
+              "<uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" android:maxSdkVersion=\"28\" />",
+              "<uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\" />",
+              "<uses-feature android:name=\"android.hardware.camera\" android:required=\"false\" />",
+              "<uses-feature android:name=\"android.hardware.microphone\" android:required=\"false\" />"
+            ].join("\n    ");
+            mf = mf.replace("<application", perms + "\n    <application android:hardwareAccelerated=\"true\"");
+            fs.writeFileSync(mfPath, mf, "utf8");
+          '
+          cat > android/app/src/main/java/com/eduboard/pro/MainActivity.java << "JAVA_EOF"
+          package com.eduboard.pro;
+
+          import android.Manifest;
+          import android.content.ContentResolver;
+          import android.content.ContentValues;
+          import android.content.pm.PackageManager;
+          import android.media.MediaScannerConnection;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.PermissionRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+          import com.getcapacitor.BridgeActivity;
+          import com.getcapacitor.BridgeWebChromeClient;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.OutputStream;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.UUID;
+          import java.util.concurrent.ConcurrentHashMap;
+
+          public class MainActivity extends BridgeActivity {
+              private static final int PERM_REQ_CODE = 2026;
+              private final Map<String, ActiveSave> activeSaves = new ConcurrentHashMap<>();
+
+              private static class ActiveSave {
+                  OutputStream out;
+                  Uri mediaUri;
+                  File legacyFile;
+                  String mimeType;
+              }
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  requestAllClassroomPermissions();
+                  configureOfflineWebView();
+              }
+
+              private void requestAllClassroomPermissions() {
+                  List<String> needed = new ArrayList<>();
+                  String[] perms = new String[] {
+                      Manifest.permission.RECORD_AUDIO,
+                      Manifest.permission.CAMERA,
+                      Manifest.permission.MODIFY_AUDIO_SETTINGS
+                  };
+                  for (String p : perms) {
+                      if (ContextCompat.checkSelfPermission(this, p) != PackageManager.PERMISSION_GRANTED) needed.add(p);
+                  }
+                  if (Build.VERSION.SDK_INT >= 31 && ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                      needed.add(Manifest.permission.BLUETOOTH_CONNECT);
+                  }
+                  if (Build.VERSION.SDK_INT <= 28 && ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                      needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+                  }
+                  if (!needed.isEmpty()) {
+                      ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), PERM_REQ_CODE);
+                  }
+              }
+
+              private void configureOfflineWebView() {
+                  if (this.bridge == null) return;
+                  WebView webView = this.bridge.getWebView();
+                  if (webView == null) return;
+                  WebSettings settings = webView.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+                  settings.setDatabaseEnabled(true);
+                  settings.setAllowFileAccess(true);
+                  settings.setAllowContentAccess(true);
+                  settings.setMediaPlaybackRequiresUserGesture(false);
+                  webView.addJavascriptInterface(new NativeFileSaver(), "EduBoardNative");
+                  webView.setWebChromeClient(new BridgeWebChromeClient(this.bridge) {
+                      @Override
+                      public void onPermissionRequest(final PermissionRequest request) {
+                          runOnUiThread(() -> {
+                              try { request.grant(request.getResources()); } catch (Exception ignored) {}
+                          });
+                      }
+                  });
+              }
+
+              public class NativeFileSaver {
+                  @JavascriptInterface
+                  public String startSave(String fileName, String mimeType) {
+                      try {
+                          String safeName = (fileName == null || fileName.isEmpty()) ? ("EduBoard_" + System.currentTimeMillis() + ".webm") : fileName;
+                          String safeMime = (mimeType == null || mimeType.isEmpty()) ? "application/octet-stream" : mimeType;
+                          String id = UUID.randomUUID().toString();
+                          ActiveSave save = new ActiveSave();
+                          save.mimeType = safeMime;
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                              ContentValues values = new ContentValues();
+                              values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                              values.put(MediaStore.Downloads.MIME_TYPE, safeMime);
+                              values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/EduBoardPro");
+                              values.put(MediaStore.Downloads.IS_PENDING, 1);
+                              ContentResolver resolver = getContentResolver();
+                              Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                              if (uri == null) return "";
+                              save.mediaUri = uri;
+                              save.out = resolver.openOutputStream(uri);
+                          } else {
+                              File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "EduBoardPro");
+                              if (!dir.exists()) dir.mkdirs();
+                              File f = new File(dir, safeName);
+                              save.legacyFile = f;
+                              save.out = new FileOutputStream(f);
+                          }
+                          if (save.out == null) return "";
+                          activeSaves.put(id, save);
+                          return id;
+                      } catch (Exception e) { return ""; }
+                  }
+
+                  @JavascriptInterface
+                  public boolean appendChunk(String id, String base64Chunk) {
+                      ActiveSave save = activeSaves.get(id);
+                      if (save == null || save.out == null) return false;
+                      try {
+                          byte[] data = Base64.decode(base64Chunk, Base64.DEFAULT);
+                          save.out.write(data);
+                          return true;
+                      } catch (Exception e) { return false; }
+                  }
+
+                  @JavascriptInterface
+                  public String finishSave(String id) {
+                      ActiveSave save = activeSaves.remove(id);
+                      if (save == null) return "";
+                      try {
+                          if (save.out != null) { save.out.flush(); save.out.close(); }
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && save.mediaUri != null) {
+                              ContentValues done = new ContentValues();
+                              done.put(MediaStore.Downloads.IS_PENDING, 0);
+                              getContentResolver().update(save.mediaUri, done, null, null);
+                              return "Downloads/EduBoardPro";
+                          } else if (save.legacyFile != null) {
+                              MediaScannerConnection.scanFile(MainActivity.this, new String[] { save.legacyFile.getAbsolutePath() }, new String[] { save.mimeType }, null);
+                              return save.legacyFile.getAbsolutePath();
+                          }
+                      } catch (Exception ignored) {}
+                      return "";
+                  }
+
+                  @JavascriptInterface
+                  public void abortSave(String id) {
+                      ActiveSave save = activeSaves.remove(id);
+                      if (save == null) return;
+                      try { if (save.out != null) save.out.close(); } catch (Exception ignored) {}
+                  }
+              }
+          }
+          JAVA_EOF
+          npx cap sync android
+
+      - name: Compile Standalone Offline Android APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk ../EduBoardPro-Offline.apk
+
+      - name: Upload Installable EduBoardPro-Offline.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: EduBoardPro-Offline-APK
+          path: EduBoardPro-Offline.apk
+          retention-days: 90
